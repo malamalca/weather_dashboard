@@ -16,7 +16,7 @@ if os.path.exists(libdir):
 import logging
 from waveshare_epd import epd4in2b_V2
 import time
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont
 import traceback
 from datetime import datetime
 from weather_sources import WeatherData
@@ -24,6 +24,7 @@ from weather_factory import WeatherSourceFactory
 import math
 import RPi.GPIO as GPIO
 import threading
+import signal
 
 logging.basicConfig(level=logging.INFO)
 
@@ -31,8 +32,8 @@ logging.basicConfig(level=logging.INFO)
 # Available sources: 'arso', 'arso_xml', 'vreme', 'vreme_html', 'kamnik', 'srednje-jarse', 'jarse'
 WEATHER_SOURCES = ['kamnik', 'jarse', 'arso']  # Sources to cycle through
 DEFAULT_SOURCE_INDEX = 0  # Starting source
-UPDATE_INTERVAL = 300  # 30 minutes (minimum 180 seconds as per precautions)
-FULL_REFRESH_CYCLES = 240  # Full refresh after 24 partial updates (every 12 hours)
+UPDATE_INTERVAL = 360  # seconds (minimum 180 seconds as per precautions)
+FULL_REFRESH_CYCLES = 240  # Full refresh after xxx partial updates (every 12 hours)
 
 # GPIO Configuration
 # Note: GPIO17 is used by e-Paper RST, so button uses GPIO22 instead
@@ -287,6 +288,55 @@ def blink_led(times=1, duration=0.2):
         time.sleep(duration)
 
 
+# Global stop event for graceful shutdown on signals
+stop_event = threading.Event()
+
+
+def _signal_handler(signum, frame):
+    logging.info(f"Received signal {signum}; initiating graceful shutdown...")
+    # Trigger stop event for main loop
+    stop_event.set()
+    # Start an immediate clear in background to ensure display is cleaned promptly
+    try:
+        t = threading.Thread(target=clear_display, kwargs={}, daemon=True)
+        t.start()
+    except Exception as e:
+        logging.error(f"Failed to start clear_display thread: {e}")
+
+
+def clear_display(epd=None):
+    """Initialize and clear the e-Paper display, then put it to sleep.
+
+    If an `epd` instance is provided it will be used; otherwise a new
+    `EPD()` instance will be created. This is safe to call from a background
+    thread during shutdown so systemd stops will clear the screen.
+    """
+    try:
+        logging.info("Clearing display (immediate cleanup)...")
+        local_epd = epd
+        if local_epd is None:
+            try:
+                local_epd = epd4in2b_V2.EPD()
+                local_epd.init()
+            except Exception as e:
+                logging.error(f"Could not init e-Paper for immediate clear: {e}")
+                local_epd = None
+
+        if local_epd:
+            try:
+                local_epd.Clear()
+                time.sleep(2)
+                local_epd.sleep()
+                logging.info("Immediate display clear complete")
+            except Exception as e:
+                logging.error(f"Error clearing display: {e}")
+    finally:
+        try:
+            epd4in2b_V2.epdconfig.module_exit(cleanup=True)
+        except Exception:
+            pass
+
+
 def main():
     """Main program loop"""
     epd = None
@@ -344,8 +394,12 @@ def main():
         weather = WeatherData()
         last_source = current_source
         
+        # Register signal handlers for graceful shutdown (SIGTERM for services)
+        signal.signal(signal.SIGTERM, _signal_handler)
+        signal.signal(signal.SIGINT, _signal_handler)
+
         # Main loop
-        while True:
+        while not stop_event.is_set():
             try:
                 # Check if source was changed via button
                 current_source = button_handler.get_current_source()
@@ -368,6 +422,12 @@ def main():
                     time.sleep(60)
                     continue
                 
+                # Ensure display is initialized (wake from sleep) before drawing
+                try:
+                    epd.init()
+                except Exception as e:
+                    logging.warning(f"Could not re-init e-Paper before update: {e}")
+
                 # Create image buffers
                 # Display dimensions: 400x300 for 4.2inch e-Paper
                 black_image = Image.new('1', (epd.width, epd.height), 255)
@@ -393,10 +453,10 @@ def main():
                 # Display on e-Paper
                 logging.info(f"Updating display with source: {current_source}")
                 epd.display(epd.getbuffer(black_image), epd.getbuffer(red_image))
-                
+
                 update_count += 1
                 logging.info(f"Display updated (cycle {update_count})")
-                
+
                 # Turn off LED after successful update
                 GPIO.output(LED_PIN, GPIO.LOW)
                 
@@ -414,7 +474,7 @@ def main():
                     time.sleep(sleep_increment)
                     sleep_elapsed += sleep_increment
                     # Check if button was pressed (source change or force update)
-                    if button_handler.check_and_clear_button_pressed() or button_handler.check_and_clear_force_update():
+                    if button_handler.check_and_clear_button_pressed() or button_handler.check_and_clear_force_update() or stop_event.is_set():
                         logging.info(f"Button press detected - interrupting sleep after {sleep_elapsed} seconds")
                         break
                 
@@ -425,9 +485,6 @@ def main():
                     epd.Clear()
                     time.sleep(2)
                     update_count = 0
-                else:
-                    # Re-initialize display after sleep
-                    epd.init()
                 
             except KeyboardInterrupt:
                 raise
@@ -448,16 +505,10 @@ def main():
         logging.error(traceback.format_exc())
     finally:
         # PRECAUTION 2 & 3: Clear screen before shutdown and sleep
-        if epd:
-            try:
-                logging.info("Cleaning up - clearing display...")
-                epd.init()
-                epd.Clear()
-                logging.info("Setting display to sleep...")
-                epd.sleep()
-                logging.info("Cleanup complete")
-            except Exception as e:
-                logging.error(f"Error during cleanup: {e}")
+        try:
+            clear_display(epd=epd)
+        except Exception as e:
+            logging.error(f"Error during cleanup: {e}")
         
         # Cleanup GPIO
         try:
@@ -474,4 +525,12 @@ def main():
 
 
 if __name__ == '__main__':
+    # Support an immediate clear mode for use from systemd ExecStop
+    if '--clear' in sys.argv or '--shutdown' in sys.argv:
+        # Run clear_display synchronously and exit
+        try:
+            clear_display()
+        except Exception as e:
+            logging.error(f"Immediate clear failed: {e}")
+        sys.exit(0)
     main()

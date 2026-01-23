@@ -12,7 +12,17 @@ from datetime import datetime, timezone, timedelta
 from PIL import Image, ImageOps
 import io
 import re
+import traceback
 from html.parser import HTMLParser
+
+# Constants
+NETWORK_TIMEOUT = 10  # seconds
+KMH_TO_MS = 3.6  # conversion factor from km/h to m/s
+COMPASS_STEP = 45  # degrees per compass direction (8-point)
+WIND_LIGHT_THRESHOLD = 1.5  # m/s
+WIND_MODERATE_THRESHOLD = 8.0  # m/s
+BEAUFORT_LIGHT_MAX = 2
+BEAUFORT_MODERATE_MAX = 5
 
 
 class WeatherData:
@@ -39,6 +49,17 @@ class WeatherData:
 class WeatherSource:
     """Base class for weather sources"""
     
+    # Slovenian to English direction mapping
+    SLOVENIAN_DIR_MAP = {
+        'S': 'N', 'J': 'S', 'V': 'E', 'Z': 'W',
+        'SV': 'NE', 'SZ': 'NW', 'JV': 'SE', 'JZ': 'SW',
+        'SSV': 'NNE', 'SVV': 'ENE', 'VJV': 'ESE', 'JJV': 'SSE',
+        'JJZ': 'SSW', 'JZZ': 'WSW', 'ZSZ': 'WNW', 'SSZ': 'NNW'
+    }
+    
+    # Compass directions (8-point)
+    COMPASS_DIRECTIONS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW']
+    
     def __init__(self, url):
         self.url = url
     
@@ -53,17 +74,30 @@ class WeatherSource:
         """Return the name of this weather source"""
         raise NotImplementedError("Subclasses must implement get_name()")
     
+    @staticmethod
+    def _safe_float(value, default=None):
+        """Safely convert value to float, return default on failure"""
+        try:
+            return float(str(value).replace(',', '.'))
+        except (ValueError, TypeError, AttributeError):
+            return default
+    
+    @classmethod
+    def _slovenian_to_english_direction(cls, direction_text):
+        """Convert Slovenian direction text to English abbreviation"""
+        direction = direction_text.upper().strip()
+        return cls.SLOVENIAN_DIR_MAP.get(direction, direction)
+    
+    @classmethod
+    def _degrees_to_direction(cls, degrees):
+        """Convert wind degrees to direction abbreviation (8-point compass)"""
+        idx = round(degrees / COMPASS_STEP) % 8
+        return cls.COMPASS_DIRECTIONS[idx]
+    
     def _direction_text_to_degrees(self, direction_text):
         """Convert direction text (N, NE, E, etc.) to degrees (0-360)"""
         # Map Slovenian abbreviations to standard English ones
-        slovenian_map = {
-            'S': 'N', 'J': 'S', 'V': 'E', 'Z': 'W',
-            'SV': 'NE', 'SZ': 'NW', 'JV': 'SE', 'JZ': 'SW'
-        }
-        
-        direction = direction_text.upper().strip()
-        if direction in slovenian_map:
-            direction = slovenian_map[direction]
+        direction = self._slovenian_to_english_direction(direction_text)
         
         # Convert to degrees
         direction_map = {
@@ -74,6 +108,25 @@ class WeatherSource:
         }
         
         return direction_map.get(direction, None)
+    
+    @staticmethod
+    def _calculate_wind_intensity(wind_speed_ms=None, beaufort=None):
+        """Calculate wind intensity from wind speed (m/s) or Beaufort scale"""
+        if beaufort is not None:
+            if beaufort <= BEAUFORT_LIGHT_MAX:
+                return 'light'
+            elif beaufort <= BEAUFORT_MODERATE_MAX:
+                return 'mod'
+            else:
+                return 'heavy'
+        elif wind_speed_ms is not None:
+            if wind_speed_ms < WIND_LIGHT_THRESHOLD:
+                return 'light'
+            elif wind_speed_ms < WIND_MODERATE_THRESHOLD:
+                return 'mod'
+            else:
+                return 'heavy'
+        return None
 
 
 class ArsoXmlWeatherSource(WeatherSource):
@@ -89,7 +142,7 @@ class ArsoXmlWeatherSource(WeatherSource):
         """Fetch and parse weather data from ARSO XML"""
         try:
             logging.info(f"Fetching weather data from {self.get_name()}...")
-            with urllib.request.urlopen(self.url, timeout=10) as response:
+            with urllib.request.urlopen(self.url, timeout=NETWORK_TIMEOUT) as response:
                 xml_data = response.read()
             
             root = ET.fromstring(xml_data)
@@ -114,44 +167,27 @@ class ArsoXmlWeatherSource(WeatherSource):
             # Parse temperature
             temp_elem = root.find('.//t')
             if temp_elem is not None:
-                try:
-                    weather_data.temperature = float(temp_elem.text)
-                except (ValueError, TypeError):
-                    weather_data.temperature = None
+                weather_data.temperature = self._safe_float(temp_elem.text)
             
             # Parse humidity
             humid_elem = root.find('.//rh')
             if humid_elem is not None:
-                try:
-                    weather_data.humidity = float(humid_elem.text)
-                except (ValueError, TypeError):
-                    weather_data.humidity = None
+                weather_data.humidity = self._safe_float(humid_elem.text)
             
             # Parse pressure
             press_elem = root.find('.//msl')
             if press_elem is not None:
-                try:
-                    weather_data.pressure = float(press_elem.text)
-                except (ValueError, TypeError):
-                    weather_data.pressure = None
+                weather_data.pressure = self._safe_float(press_elem.text)
             
             # Parse wind speed
             wind_elem = root.find('.//ff_val')
             if wind_elem is not None:
-                try:
-                    weather_data.wind_speed = float(wind_elem.text)
-                except (ValueError, TypeError):
-                    weather_data.wind_speed = None
+                weather_data.wind_speed = self._safe_float(wind_elem.text)
             
             # Parse wind direction - use dd_val for numeric degrees
             wind_dir_elem = root.find('.//dd_val')
             if wind_dir_elem is not None and wind_dir_elem.text:
-                try:
-                    weather_data.wind_direction = float(wind_dir_elem.text)
-                except (ValueError, TypeError):
-                    weather_data.wind_direction = None
-            else:
-                weather_data.wind_direction = None
+                weather_data.wind_direction = self._safe_float(wind_dir_elem.text)
             
             # Store text direction for reference
             wind_dir_text_elem = root.find('.//dd_shortText')
@@ -186,7 +222,7 @@ class ArsoXmlWeatherSource(WeatherSource):
             
             if weather_data.icon_url is not None:
                 try:
-                    with urllib.request.urlopen(weather_data.icon_url, timeout=10) as icon_response:
+                    with urllib.request.urlopen(weather_data.icon_url, timeout=NETWORK_TIMEOUT) as icon_response:
                         icon_data = icon_response.read()
                         # Open the image and convert to 1-bit BMP
                         icon_img = Image.open(io.BytesIO(icon_data))
@@ -200,8 +236,7 @@ class ArsoXmlWeatherSource(WeatherSource):
                         weather_data.icon_image = icon_img
                 except Exception as icon_error:
                     logging.error(f"Error downloading weather icon: {icon_error}")
-                    import traceback as tb
-                    logging.error(tb.format_exc())
+                    logging.error(traceback.format_exc())
                     weather_data.icon_image = None
             
             # Parse wind direction icon name (already set above in wind direction parsing)
@@ -219,13 +254,23 @@ class ArsoXmlWeatherSource(WeatherSource):
             
         except Exception as e:
             logging.error(f"Error fetching weather data from ARSO XML: {e}")
-            import traceback
             logging.error(traceback.format_exc())
             return False
 
 
 class VremeHtmlWeatherSource(WeatherSource):
     """HTML weather source from http://88.200.53.185/~vreme/"""
+    
+    # Pre-compile regex patterns for better performance
+    TIMESTAMP_PATTERN = re.compile(r'page updated\s+(\d+\.\s+\d+\.\s+\d+\s+\d+:\d+:\d+)')
+    TEMP_PATTERN = re.compile(r'<td>Temperatura</td>\s*<td>([-+]?\d+[,.]?\d*)(?:&nbsp;)?(?:&deg;|°)C</td>', re.IGNORECASE)
+    HUMIDITY_PATTERN = re.compile(r'<td>Vlaga</td>\s*<td>(\d+)%</td>', re.IGNORECASE)
+    PRESSURE_PATTERN = re.compile(r'<td>Barometer(?:&nbsp;)?</td>\s*<td>(\d+[,.]?\d*)(?:&nbsp;)?mb</td>', re.IGNORECASE)
+    WIND_SPEED_PATTERN = re.compile(r'Povprečna hitrost vetra[^\d]*([\d,\.]+)\s*km/h', re.IGNORECASE)
+    WIND_DIR_PATTERN = re.compile(r'<td>Smer vetra</td>\s*<td>(\d+)(?:&deg;|°)?\s*([A-Z\-]*)</td>', re.IGNORECASE)
+    PRECIP_PATTERN = re.compile(r'<td>Količina padavin v zadnji uri</td>\s*<td>(\d+[,.]?\d*)(?:&nbsp;)?mm</td>', re.IGNORECASE)
+    DESC_PATTERN = re.compile(r'Vremenska napoved:\s*([^<\n]+)')
+    BEAUFORT_PATTERN = re.compile(r'Beaufort F(\d+)')
     
     def __init__(self):
         super().__init__("http://88.200.53.185/~vreme/")
@@ -244,63 +289,48 @@ class VremeHtmlWeatherSource(WeatherSource):
             weather_data.location = "Kamnik"
             
             # Parse timestamp from page update time
-            timestamp_match = re.search(r'page updated\s+(\d+\.\s+\d+\.\s+\d+\s+\d+:\d+:\d+)', html_data)
+            timestamp_match = self.TIMESTAMP_PATTERN.search(html_data)
             if timestamp_match:
                 weather_data.timestamp = timestamp_match.group(1).strip()
             
             # Parse temperature - HTML format: <td>Temperatura</td><td>-4,3&nbsp;&deg;C</td>
-            temp_match = re.search(r'<td>Temperatura</td>\s*<td>([-+]?\d+[,.]?\d*)(?:&nbsp;)?(?:&deg;|°)C</td>', html_data, re.IGNORECASE)
+            temp_match = self.TEMP_PATTERN.search(html_data)
             if temp_match:
-                try:
-                    weather_data.temperature = float(temp_match.group(1).replace(',', '.'))
-                except (ValueError, TypeError):
-                    weather_data.temperature = None
+                weather_data.temperature = self._safe_float(temp_match.group(1))
             
             # Parse humidity - HTML format: <td>Vlaga</td><td>79%</td>
-            humidity_match = re.search(r'<td>Vlaga</td>\s*<td>(\d+)%</td>', html_data, re.IGNORECASE)
+            humidity_match = self.HUMIDITY_PATTERN.search(html_data)
             if humidity_match:
-                try:
-                    weather_data.humidity = float(humidity_match.group(1))
-                except (ValueError, TypeError):
-                    weather_data.humidity = None
+                weather_data.humidity = self._safe_float(humidity_match.group(1))
             
             # Parse pressure - HTML format: <td>Barometer&nbsp;</td><td>1028,16&nbsp;mb</td>
-            pressure_match = re.search(r'<td>Barometer(?:&nbsp;)?</td>\s*<td>(\d+[,.]?\d*)(?:&nbsp;)?mb</td>', html_data, re.IGNORECASE)
+            pressure_match = self.PRESSURE_PATTERN.search(html_data)
             if pressure_match:
-                try:
-                    weather_data.pressure = float(pressure_match.group(1).replace(',', '.'))
-                except (ValueError, TypeError):
-                    weather_data.pressure = None
+                weather_data.pressure = self._safe_float(pressure_match.group(1))
             
             # Parse wind speed - HTML format: | Povprečna hitrost vetra | 0,0 km/h |
-            wind_speed_match = re.search(r'Povprečna hitrost vetra[^\d]*([\d,\.]+)\s*km/h', html_data, re.IGNORECASE)
+            wind_speed_match = self.WIND_SPEED_PATTERN.search(html_data)
             if wind_speed_match:
-                try:
-                    wind_kmh = float(wind_speed_match.group(1).replace(',', '.'))
-                    weather_data.wind_speed = wind_kmh / 3.6  # Convert km/h to m/s
-                except (ValueError, TypeError):
-                    weather_data.wind_speed = None
+                wind_kmh = self._safe_float(wind_speed_match.group(1))
+                if wind_kmh is not None:
+                    weather_data.wind_speed = wind_kmh / KMH_TO_MS  # Convert km/h to m/s
             
             # Parse wind direction - HTML format: <td>Smer vetra</td><td>0&deg; ---</td>
-            wind_dir_match = re.search(r'<td>Smer vetra</td>\s*<td>(\d+)(?:&deg;|°)?\s*([A-Z\-]*)</td>', html_data, re.IGNORECASE)
+            wind_dir_match = self.WIND_DIR_PATTERN.search(html_data)
             if wind_dir_match:
-                try:
-                    wind_degrees = int(wind_dir_match.group(1))
-                    wind_text = wind_dir_match.group(2).strip() if wind_dir_match.group(2) else ''
-                    
-                    # Store degrees (0-360)
-                    if wind_text == '---' or wind_text == '' or wind_degrees == 0:
-                        weather_data.wind_direction = None
-                        weather_data.wind_dir_icon_name = None
-                    else:
-                        weather_data.wind_direction = float(wind_degrees)
-                        weather_data.wind_dir_icon_name = self._degrees_to_direction(wind_degrees)
-                except (ValueError, TypeError):
+                wind_degrees = self._safe_float(wind_dir_match.group(1))
+                wind_text = wind_dir_match.group(2).strip() if wind_dir_match.group(2) else ''
+                
+                # Store degrees (0-360)
+                if wind_text == '---' or wind_text == '' or wind_degrees == 0 or wind_degrees is None:
                     weather_data.wind_direction = None
                     weather_data.wind_dir_icon_name = None
+                else:
+                    weather_data.wind_direction = wind_degrees
+                    weather_data.wind_dir_icon_name = self._degrees_to_direction(wind_degrees)
             
             # Parse precipitation - HTML format: <td>Količina padavin v zadnji uri</td><td>0,0&nbsp;mm</td>
-            precip_match = re.search(r'<td>Količina padavin v zadnji uri</td>\s*<td>(\d+[,.]?\d*)(?:&nbsp;)?mm</td>', html_data, re.IGNORECASE)
+            precip_match = self.PRECIP_PATTERN.search(html_data)
             if precip_match:
                 precip_value = precip_match.group(1).replace(',', '.')
                 weather_data.precipitation = f"{precip_value} mm"
@@ -310,40 +340,36 @@ class VremeHtmlWeatherSource(WeatherSource):
                         f"Pressure: {weather_data.pressure}, Wind: {weather_data.wind_speed}")
             
             # Parse weather description - looking for "Vremenska napoved: Jasno."
-            desc_match = re.search(r'Vremenska napoved:\s*([^<\n]+)', html_data)
+            desc_match = self.DESC_PATTERN.search(html_data)
             if desc_match:
                 weather_data.description = desc_match.group(1).strip()
             
             # Determine wind intensity from Beaufort scale
-            beaufort_match = re.search(r'Beaufort F(\d+)', html_data)
+            beaufort_match = self.BEAUFORT_PATTERN.search(html_data)
             if beaufort_match:
                 beaufort = int(beaufort_match.group(1))
-                if beaufort <= 2:
-                    weather_data.wind_intensity = 'light'
-                elif beaufort <= 5:
-                    weather_data.wind_intensity = 'mod'
-                else:
-                    weather_data.wind_intensity = 'heavy'
+                weather_data.wind_intensity = self._calculate_wind_intensity(beaufort=beaufort)
             
             logging.info("Weather data fetched successfully from Vreme HTML")
             return True
             
         except Exception as e:
             logging.error(f"Error fetching weather data from Vreme HTML: {e}")
-            import traceback
             logging.error(traceback.format_exc())
             return False
-    
-    def _degrees_to_direction(self, degrees):
-        """Convert wind degrees to direction abbreviation"""
-        # Standard 8-point compass
-        directions = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW']
-        idx = round(degrees / 45) % 8
-        return directions[idx]
 
 
 class SrednjeJarseWeatherSource(WeatherSource):
     """HTML weather source from https://srednje-jarse.zevs.si/"""
+    
+    # Pre-compile regex patterns for better performance
+    TIMESTAMP_PATTERN = re.compile(r'(\d{2}\.\s*\d{2}\.\s*\d{4}\s+\d{2}:\d{2}:\d{2})\s*CET')
+    TEMP_PATTERN = re.compile(r'<td>Temperatura</td>\s*<td>([-+]?\d+[,.]?\d*)°C</td>', re.IGNORECASE)
+    HUMIDITY_PATTERN = re.compile(r'<td>Relativna vlažnost</td>\s*<td>(\d+)%</td>', re.IGNORECASE)
+    PRESSURE_PATTERN = re.compile(r'<td>Zračni tlak</td>\s*<td>(\d+)\s*mbar</td>', re.IGNORECASE)
+    WIND_PATTERN = re.compile(r'<td>Hitrost vetra</td>\s*<td>([\d,\.]+)\s*km/h\s*([A-ZŽŠČ]+)?\s*\((\d+)°\)</td>', re.IGNORECASE)
+    WIND_SPEED_ONLY_PATTERN = re.compile(r'<td>Hitrost vetra</td>\s*<td>([\d,\.]+)\s*km/h', re.IGNORECASE)
+    PRECIP_PATTERN = re.compile(r'<td>Padavine danes</td>\s*<td>([\d,\.]+)\s*mm</td>', re.IGNORECASE)
     
     def __init__(self):
         super().__init__("https://srednje-jarse.zevs.si/")
@@ -362,66 +388,52 @@ class SrednjeJarseWeatherSource(WeatherSource):
             weather_data.location = "Srednje Jarše"
             
             # Parse timestamp - format: 21. 01. 2026 07:05:00 CET
-            timestamp_match = re.search(r'(\d{2}\.\s*\d{2}\.\s*\d{4}\s+\d{2}:\d{2}:\d{2})\s*CET', html_data)
+            timestamp_match = self.TIMESTAMP_PATTERN.search(html_data)
             if timestamp_match:
                 weather_data.timestamp = timestamp_match.group(1).strip()
             
             # Parse temperature from table - format: <td>Temperatura</td><td>-4,4°C</td>
-            temp_match = re.search(r'<td>Temperatura</td>\s*<td>([-+]?\d+[,.]?\d*)°C</td>', html_data, re.IGNORECASE)
+            temp_match = self.TEMP_PATTERN.search(html_data)
             if temp_match:
-                try:
-                    weather_data.temperature = float(temp_match.group(1).replace(',', '.'))
-                except (ValueError, TypeError):
-                    weather_data.temperature = None
+                weather_data.temperature = self._safe_float(temp_match.group(1))
             
             # Parse humidity - format: <td>Relativna vlažnost</td><td>83%</td>
-            humidity_match = re.search(r'<td>Relativna vlažnost</td>\s*<td>(\d+)%</td>', html_data, re.IGNORECASE)
+            humidity_match = self.HUMIDITY_PATTERN.search(html_data)
             if humidity_match:
-                try:
-                    weather_data.humidity = float(humidity_match.group(1))
-                except (ValueError, TypeError):
-                    weather_data.humidity = None
+                weather_data.humidity = self._safe_float(humidity_match.group(1))
             
             # Parse pressure - format: <td>Zračni tlak</td><td>1022 mbar</td>
-            pressure_match = re.search(r'<td>Zračni tlak</td>\s*<td>(\d+)\s*mbar</td>', html_data, re.IGNORECASE)
+            pressure_match = self.PRESSURE_PATTERN.search(html_data)
             if pressure_match:
-                try:
-                    weather_data.pressure = float(pressure_match.group(1))
-                except (ValueError, TypeError):
-                    weather_data.pressure = None
+                weather_data.pressure = self._safe_float(pressure_match.group(1))
             
             # Parse wind speed and direction - format: <td>Hitrost vetra</td><td>4,8 km/h JJV (158°)</td> or <td>0,0 km/h N/A (Ni podatka)</td>
             # First try to parse with direction in degrees
-            wind_match = re.search(r'<td>Hitrost vetra</td>\s*<td>([\d,\.]+)\s*km/h\s*([A-ZŽŠČ]+)?\s*\((\d+)°\)</td>', html_data, re.IGNORECASE)
+            wind_match = self.WIND_PATTERN.search(html_data)
             if wind_match:
-                try:
-                    wind_kmh = float(wind_match.group(1).replace(',', '.'))
-                    weather_data.wind_speed = wind_kmh / 3.6  # Convert km/h to m/s
-                    
-                    wind_degrees = int(wind_match.group(3))
-                    weather_data.wind_direction = float(wind_degrees)
-                    
-                    # Get wind direction text if available
-                    wind_text = wind_match.group(2).strip() if wind_match.group(2) else ''
-                    if wind_text:
-                        weather_data.wind_dir_icon_name = self._slovenian_dir_to_english(wind_text)
-                    else:
-                        weather_data.wind_dir_icon_name = self._degrees_to_direction(wind_degrees)
-                except (ValueError, TypeError):
-                    weather_data.wind_speed = None
-                    weather_data.wind_direction = None
+                wind_kmh = self._safe_float(wind_match.group(1))
+                if wind_kmh is not None:
+                    weather_data.wind_speed = wind_kmh / KMH_TO_MS  # Convert km/h to m/s
+                
+                wind_degrees = self._safe_float(wind_match.group(3))
+                weather_data.wind_direction = wind_degrees
+                
+                # Get wind direction text if available
+                wind_text = wind_match.group(2).strip() if wind_match.group(2) else ''
+                if wind_text and wind_degrees is not None:
+                    weather_data.wind_dir_icon_name = self._slovenian_to_english_direction(wind_text)
+                elif wind_degrees is not None:
+                    weather_data.wind_dir_icon_name = self._degrees_to_direction(wind_degrees)
             else:
                 # Try simpler pattern for when there's no wind direction (N/A)
-                wind_speed_only = re.search(r'<td>Hitrost vetra</td>\s*<td>([\d,\.]+)\s*km/h', html_data, re.IGNORECASE)
+                wind_speed_only = self.WIND_SPEED_ONLY_PATTERN.search(html_data)
                 if wind_speed_only:
-                    try:
-                        wind_kmh = float(wind_speed_only.group(1).replace(',', '.'))
-                        weather_data.wind_speed = wind_kmh / 3.6  # Convert km/h to m/s
-                    except (ValueError, TypeError):
-                        weather_data.wind_speed = None
+                    wind_kmh = self._safe_float(wind_speed_only.group(1))
+                    if wind_kmh is not None:
+                        weather_data.wind_speed = wind_kmh / KMH_TO_MS  # Convert km/h to m/s
             
             # Parse precipitation - format: <td>Padavine danes</td><td>0,0 mm</td>
-            precip_match = re.search(r'<td>Padavine danes</td>\s*<td>([\d,\.]+)\s*mm</td>', html_data, re.IGNORECASE)
+            precip_match = self.PRECIP_PATTERN.search(html_data)
             if precip_match:
                 precip_value = precip_match.group(1).replace(',', '.')
                 weather_data.precipitation = f"{precip_value} mm"
@@ -432,36 +444,12 @@ class SrednjeJarseWeatherSource(WeatherSource):
             
             # Determine wind intensity based on wind speed (m/s)
             if weather_data.wind_speed is not None:
-                if weather_data.wind_speed < 1.5:  # < 5.4 km/h
-                    weather_data.wind_intensity = 'light'
-                elif weather_data.wind_speed < 8.0:  # < 28.8 km/h
-                    weather_data.wind_intensity = 'mod'
-                else:
-                    weather_data.wind_intensity = 'heavy'
+                weather_data.wind_intensity = self._calculate_wind_intensity(wind_speed_ms=weather_data.wind_speed)
             
             logging.info("Weather data fetched successfully from Srednje Jarše HTML")
             return True
             
         except Exception as e:
             logging.error(f"Error fetching weather data from Srednje Jarše HTML: {e}")
-            import traceback
             logging.error(traceback.format_exc())
             return False
-    
-    def _degrees_to_direction(self, degrees):
-        """Convert wind degrees to direction abbreviation"""
-        # Standard 8-point compass
-        directions = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW']
-        idx = round(degrees / 45) % 8
-        return directions[idx]
-    
-    def _slovenian_dir_to_english(self, direction_text):
-        """Convert Slovenian direction text to English abbreviation"""
-        slovenian_map = {
-            'S': 'N', 'J': 'S', 'V': 'E', 'Z': 'W',
-            'SV': 'NE', 'SZ': 'NW', 'JV': 'SE', 'JZ': 'SW',
-            'SSV': 'NNE', 'SVV': 'ENE', 'VJV': 'ESE', 'JJV': 'SSE',
-            'JJZ': 'SSW', 'JZZ': 'WSW', 'ZSZ': 'WNW', 'SSZ': 'NNW'
-        }
-        direction = direction_text.upper().strip()
-        return slovenian_map.get(direction, direction)
